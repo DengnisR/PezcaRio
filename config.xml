@@ -1,0 +1,28 @@
+<?xml version='1.0' encoding='utf-8'?>
+<widget id="com.riopesca.app" version="1.0.0" xmlns="http://www.w3.org/ns/widgets" xmlns:cdv="http://cordova.apache.org/ns/1.0">
+    <name>RíoPesca</name>
+    <description>
+        Control diario de pesca de río por pescador, asignación de precios por kilo, registro de clientes y despacho de ventas con base de datos SQLite interna.
+    </description>
+    <author email="soporte@riopesca.local" href="https://riopesca.local">
+        RíoPesca
+    </author>
+    <content src="index.html" />
+    <allow-intent href="http://*/*" />
+    <allow-intent href="https://*/*" />
+    <preference name="ScrollEnabled" value="false" />
+    <preference name="BackupWebStorage" value="none" />
+    <preference name="Orientation" value="default" />
+    <preference name="AndroidXEnabled" value="true" />
+    <preference name="StatusBarOverlaysWebView" value="false" />
+    <preference name="StatusBarBackgroundColor" value="#0F5E6E" />
+    <preference name="AndroidWindowSplashScreenAnimatedIcon" value="res/screen/android/splash.png" />
+    <platform name="android">
+        <preference name="android-minSdkVersion" value="24" />
+        <preference name="android-targetSdkVersion" value="34" />
+        <preference name="Scheme" value="https" />
+        <preference name="Hostname" value="localhost" />
+        <allow-intent href="market:*" />
+    </platform>
+    <plugin name="cordova-sqlite-storage" spec="^6.1.0" />
+</widget>

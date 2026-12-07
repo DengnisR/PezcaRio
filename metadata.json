@@ -1,0 +1,8 @@
+{
+  "name": "RíoPesca — Registro de Pesca y Despacho",
+  "description": "Aplicación web y Android (Cordova + SQLite) para registrar clientes, pesca diaria por pescador en kilos, precios por kilo y despachos de venta.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
