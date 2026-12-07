@@ -3,17 +3,20 @@ import {useCallback, useEffect, useState} from 'react';
 import {ClientsView} from './components/ClientsView';
 import {DispatchView, type CartLine} from './components/DispatchView';
 import {JornadaView} from './components/JornadaView';
+import {OfflineIndicator, PWAInstallButton} from './components/PWAInstallButton';
 import {SalesHistoryView} from './components/SalesHistoryView';
 import {
   getDailySummary,
   getFishermanBreakdownByDate,
   getSettings,
+  getSyncStatus,
   initDatabase,
   listAvailableCatches,
   listCatchesByDate,
   listClients,
   listFishermen,
   listFishTypes,
+  runSyncNow,
 } from './db/repository';
 import type {
   Client,
@@ -22,6 +25,7 @@ import type {
   Fisherman,
   FishermanDailyBreakdown,
   FishType,
+  SyncStatus,
 } from './types/domain';
 import {getTodayIsoDate} from './utils/format';
 
@@ -55,20 +59,30 @@ export default function App() {
   const [breakdown, setBreakdown] = useState<FishermanDailyBreakdown[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
 
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>({
+    pendingCount: 0,
+    lastSyncedAt: null,
+    syncEndpoint: '',
+  });
+  const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [syncBannerText, setSyncBannerText] = useState<string | null>(null);
+
   const [cart, setCart] = useState<CartLine[]>([]);
   const [triggerCatchModal, setTriggerCatchModal] = useState(false);
 
   const refreshData = useCallback(async (dateToLoad: string) => {
-    const [settings, sum, dayCatches, avail, fms, types, bd, clientList] = await Promise.all([
-      getSettings(),
-      getDailySummary(dateToLoad),
-      listCatchesByDate(dateToLoad),
-      listAvailableCatches(dateToLoad),
-      listFishermen(),
-      listFishTypes(),
-      getFishermanBreakdownByDate(dateToLoad),
-      listClients(),
-    ]);
+    const [settings, sum, dayCatches, avail, fms, types, bd, clientList, syncInfo] =
+      await Promise.all([
+        getSettings(),
+        getDailySummary(dateToLoad),
+        listCatchesByDate(dateToLoad),
+        listAvailableCatches(dateToLoad),
+        listFishermen(),
+        listFishTypes(),
+        getFishermanBreakdownByDate(dateToLoad),
+        listClients(),
+        getSyncStatus(),
+      ]);
 
     setCurrencySymbol(settings.currency_symbol);
     setSummary(sum);
@@ -78,7 +92,40 @@ export default function App() {
     setFishTypes(types);
     setBreakdown(bd);
     setClients(clientList);
+    setSyncStatus(syncInfo);
   }, []);
+
+  const triggerSync = useCallback(
+    async (showSuccessToast = true) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return;
+      }
+      setSyncState('syncing');
+      try {
+        const res = await runSyncNow();
+        const latestStatus = await getSyncStatus();
+        setSyncStatus(latestStatus);
+
+        if (showSuccessToast && res.syncedCount > 0) {
+          setSyncBannerText(
+            `Sincronizado (${res.syncedCount} ${res.syncedCount === 1 ? 'cambio' : 'cambios'})`,
+          );
+          setSyncState('synced');
+          window.setTimeout(() => {
+            setSyncState('idle');
+            setSyncBannerText(null);
+          }, 4000);
+        } else {
+          setSyncState('idle');
+        }
+      } catch {
+        const latestStatus = await getSyncStatus();
+        setSyncStatus(latestStatus);
+        setSyncState('error');
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     let active = true;
@@ -89,6 +136,9 @@ export default function App() {
         await refreshData(selectedDate);
         if (active) {
           setBooting(false);
+          if (typeof navigator !== 'undefined' && navigator.onLine) {
+            triggerSync(false);
+          }
         }
       } catch (err) {
         if (active) {
@@ -102,7 +152,16 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [refreshData, selectedDate]);
+  }, [refreshData, selectedDate, triggerSync]);
+
+  // Auto-sync when connectivity is restored
+  useEffect(() => {
+    const handleOnline = () => {
+      triggerSync(true);
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [triggerSync]);
 
   const handleQuickDispatch = (catchItem: FishCatch) => {
     setCart((prev) => {
@@ -208,10 +267,21 @@ export default function App() {
             );
           })}
         </nav>
+
+        <div className="p-3 border-t border-slate-200">
+          <PWAInstallButton />
+        </div>
       </aside>
 
       {/* Main Content Column */}
       <div className="flex-1 lg:pl-56 flex flex-col min-h-screen">
+        <OfflineIndicator
+          pendingCount={syncStatus.pendingCount}
+          syncState={syncState}
+          syncBannerText={syncBannerText}
+          onSyncNow={() => triggerSync(true)}
+        />
+
         {/* Desktop Top Bar */}
         <header className="hidden lg:flex h-14 px-8 bg-white border-b border-slate-200 items-center justify-between gap-8 sticky top-0 z-20">
           <h1 className="text-base font-semibold text-slate-900 whitespace-nowrap shrink-0">
@@ -252,7 +322,7 @@ export default function App() {
         </header>
 
         {/* Mobile Sticky Top Bar */}
-        <header className="lg:hidden sticky top-0 z-30 h-[52px] pt-safe bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 flex items-center justify-between gap-3">
+        <header className="lg:hidden sticky top-0 z-30 h-[52px] pt-safe bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 flex items-center justify-between gap-2">
           <span className="text-base font-bold tracking-tight text-slate-900 font-display whitespace-nowrap shrink-0">
             RíoPesca
           </span>
@@ -265,17 +335,20 @@ export default function App() {
             aria-label="Fecha de jornada"
           />
 
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('jornada');
-              setTriggerCatchModal(true);
-            }}
-            className="min-h-[38px] px-3 rounded-xl bg-[#0F5E6E] text-white text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Pesca</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <PWAInstallButton compact />
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('jornada');
+                setTriggerCatchModal(true);
+              }}
+              className="min-h-[38px] px-3 rounded-xl bg-[#0F5E6E] text-white text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Pesca</span>
+            </button>
+          </div>
         </header>
 
         {/* Workspace Content */}
@@ -322,6 +395,8 @@ export default function App() {
             <SalesHistoryView
               selectedDate={selectedDate}
               currencySymbol={currencySymbol}
+              syncStatus={syncStatus}
+              onManualSync={() => triggerSync(true)}
               onCurrencyChanged={async (sym) => {
                 setCurrencySymbol(sym);
               }}

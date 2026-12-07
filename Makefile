@@ -46,11 +46,13 @@ build-dev:
 build-prod:
 	npm run build
 
-sync-dev: build-dev
+sync-dev:
+	CORDOVA_BUILD=true $(VITE) build --mode development
 	node scripts/sync-cordova.mjs
 	@if [ -d "platforms/android" ]; then $(CORDOVA) prepare android; fi
 
-sync-prod: build-prod
+sync-prod:
+	CORDOVA_BUILD=true npm run build
 	node scripts/sync-cordova.mjs
 	@if [ -d "platforms/android" ]; then $(CORDOVA) prepare android; fi
 

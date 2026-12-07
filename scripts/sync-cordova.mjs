@@ -16,10 +16,17 @@ if (fs.existsSync(wwwDir)) {
 
 fs.cpSync(distDir, wwwDir, {recursive: true, force: true});
 
-// Remove browser preview cordova.js stub so Cordova native build generates the real runtime
-const stubCordova = path.join(wwwDir, 'cordova.js');
-if (fs.existsSync(stubCordova)) {
-  fs.rmSync(stubCordova, {force: true});
+// Remove browser preview cordova.js stub and PWA service worker files for native Cordova
+for (const entry of fs.readdirSync(wwwDir)) {
+  if (
+    entry === 'cordova.js' ||
+    entry === 'sw.js' ||
+    entry === 'registerSW.js' ||
+    entry === 'manifest.webmanifest' ||
+    entry.startsWith('workbox-')
+  ) {
+    fs.rmSync(path.join(wwwDir, entry), {force: true});
+  }
 }
 
 console.log('Sincronización completada: dist/ -> www/');

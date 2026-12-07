@@ -10,8 +10,10 @@ import type {
   FishermanDailyBreakdown,
   FishType,
   SaleStatus,
+  SyncQueueItem,
+  SyncStatus,
 } from '../types/domain';
-import {getSqliteDriver, type SqliteDriver} from './sqliteAdapter';
+import {getSqliteDriver, type SqliteDriver, type SqliteExecutor} from './sqliteAdapter';
 
 function round2(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100;
@@ -164,10 +166,25 @@ export async function initDatabase(): Promise<SqliteDriver> {
     }
   }
 
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS sync_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      entity TEXT NOT NULL,
+      action TEXT NOT NULL,
+      record_id INTEGER,
+      payload TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      error_message TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      synced_at TEXT
+    )
+  `);
+
   await db.execute(`CREATE INDEX IF NOT EXISTS idx_catches_date ON catches(catch_date)`);
   await db.execute(`CREATE INDEX IF NOT EXISTS idx_catch_fishermen_catch ON catch_fishermen(catch_id)`);
   await db.execute(`CREATE INDEX IF NOT EXISTS idx_dispatches_date ON dispatches(dispatch_date)`);
   await db.execute(`CREATE INDEX IF NOT EXISTS idx_dispatch_items_catch ON dispatch_items(catch_id)`);
+  await db.execute(`CREATE INDEX IF NOT EXISTS idx_sync_queue_status ON sync_queue(status)`);
 
   const existingCurrency = await db.query<{value: string}>(
     `SELECT value FROM settings WHERE key = 'currency_symbol'`,
@@ -180,11 +197,53 @@ export async function initDatabase(): Promise<SqliteDriver> {
   return db;
 }
 
+function isOnlineNow(): boolean {
+  return typeof navigator === 'undefined' ? true : navigator.onLine;
+}
+
+async function enqueueSyncEvent(
+  executor: SqliteExecutor,
+  entity: string,
+  action: string,
+  recordId: number | null,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  const now = new Date().toISOString();
+  const endpointRows = await executor.query<{value: string}>(
+    `SELECT value FROM settings WHERE key = 'sync_endpoint'`,
+  );
+  const endpoint = endpointRows[0]?.value?.trim() || '';
+  const shouldRemainPending = !isOnlineNow() || Boolean(endpoint);
+
+  await executor.execute(
+    `INSERT INTO sync_queue (entity, action, record_id, payload, status, error_message, created_at, synced_at)
+     VALUES (?, ?, ?, ?, ?, '', ?, ?)`,
+    [
+      entity,
+      action,
+      recordId,
+      JSON.stringify(payload),
+      shouldRemainPending ? 'pending' : 'synced',
+      now,
+      shouldRemainPending ? null : now,
+    ],
+  );
+}
+
+async function saveLastSyncedAt(db: SqliteDriver, iso: string): Promise<void> {
+  await db.execute(
+    `INSERT INTO settings (key, value) VALUES ('last_synced_at', ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    [iso],
+  );
+}
+
 export async function getSettings(): Promise<AppSettings> {
   const db = await initDatabase();
   const rows = await db.query<{key: string; value: string}>(`SELECT key, value FROM settings`);
   const currency = rows.find((r) => r.key === 'currency_symbol')?.value || '$';
-  return {currency_symbol: currency};
+  const endpoint = rows.find((r) => r.key === 'sync_endpoint')?.value ?? '';
+  return {currency_symbol: currency, sync_endpoint: endpoint};
 }
 
 export async function updateCurrencySymbol(symbol: string): Promise<void> {
@@ -195,6 +254,136 @@ export async function updateCurrencySymbol(symbol: string): Promise<void> {
      ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     [clean],
   );
+  await enqueueSyncEvent(db, 'settings', 'update_currency', null, {currency_symbol: clean});
+}
+
+export async function updateSyncEndpoint(url: string): Promise<void> {
+  const clean = url.trim();
+  const db = await initDatabase();
+  await db.execute(
+    `INSERT INTO settings (key, value) VALUES ('sync_endpoint', ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    [clean],
+  );
+}
+
+export async function getSyncStatus(): Promise<SyncStatus> {
+  const db = await initDatabase();
+  const [pendingRow, lastSyncedRow, settings] = await Promise.all([
+    db.query<{cnt: number}>(`SELECT COUNT(*) AS cnt FROM sync_queue WHERE status != 'synced'`),
+    db.query<{value: string}>(`SELECT value FROM settings WHERE key = 'last_synced_at'`),
+    getSettings(),
+  ]);
+  return {
+    pendingCount: pendingRow[0]?.cnt ?? 0,
+    lastSyncedAt: lastSyncedRow[0]?.value || null,
+    syncEndpoint: settings.sync_endpoint,
+  };
+}
+
+export async function runSyncNow(): Promise<{
+  syncedCount: number;
+  pendingCount: number;
+  mode: 'remote' | 'local';
+}> {
+  const db = await initDatabase();
+
+  const pending = await db.query<SyncQueueItem>(
+    `SELECT * FROM sync_queue WHERE status != 'synced' ORDER BY id ASC`,
+  );
+
+  if (!isOnlineNow()) {
+    return {syncedCount: 0, pendingCount: pending.length, mode: 'local'};
+  }
+
+  const settings = await getSettings();
+  const endpoint = settings.sync_endpoint.trim();
+
+  if (endpoint) {
+    if (pending.length === 0) {
+      const now = new Date().toISOString();
+      await saveLastSyncedAt(db, now);
+      return {syncedCount: 0, pendingCount: 0, mode: 'remote'};
+    }
+
+    const [clients, fishermen, fishTypes, catches, dispatches] = await Promise.all([
+      listClients(),
+      listFishermen(),
+      listFishTypes(),
+      db.query<FishCatch>(`SELECT * FROM catches ORDER BY id DESC LIMIT 250`),
+      listDispatches(),
+    ]);
+    const snapshot = {
+      updatedAt: new Date().toISOString(),
+      currencySymbol: settings.currency_symbol,
+      clients,
+      fishermen,
+      fishTypes,
+      catches,
+      dispatches: dispatches.slice(0, 250),
+    };
+
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          app: 'riopesca',
+          timestamp: new Date().toISOString(),
+          operations: pending.map((item) => ({
+            id: item.id,
+            entity: item.entity,
+            action: item.action,
+            record_id: item.record_id,
+            payload: JSON.parse(item.payload),
+            created_at: item.created_at,
+          })),
+          snapshot,
+        }),
+      });
+
+      if (!response.ok) {
+        const msg = `HTTP ${response.status}`;
+        await db.execute(
+          `UPDATE sync_queue SET status = 'error', error_message = ? WHERE status != 'synced'`,
+          [msg],
+        );
+        throw new Error(`El servidor respondió ${msg}. Los datos siguen guardados localmente.`);
+      }
+
+      const now = new Date().toISOString();
+      const ids = pending.map((p) => p.id);
+      const placeholders = ids.map(() => '?').join(',');
+      await db.execute(
+        `UPDATE sync_queue SET status = 'synced', error_message = '', synced_at = ? WHERE id IN (${placeholders})`,
+        [now, ...ids],
+      );
+      await saveLastSyncedAt(db, now);
+      return {syncedCount: pending.length, pendingCount: 0, mode: 'remote'};
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error de red';
+      await db.execute(
+        `UPDATE sync_queue SET status = 'error', error_message = ? WHERE status != 'synced'`,
+        [msg],
+      );
+      throw err;
+    }
+  }
+
+  // Local-only mode: reconcile offline SQLite queue once connectivity returns
+  if (pending.length > 0) {
+    const now = new Date().toISOString();
+    const ids = pending.map((p) => p.id);
+    const placeholders = ids.map(() => '?').join(',');
+    await db.execute(
+      `UPDATE sync_queue SET status = 'synced', error_message = '', synced_at = ? WHERE id IN (${placeholders})`,
+      [now, ...ids],
+    );
+    await saveLastSyncedAt(db, now);
+    return {syncedCount: pending.length, pendingCount: 0, mode: 'local'};
+  }
+
+  return {syncedCount: 0, pendingCount: 0, mode: 'local'};
 }
 
 // ---------- CLIENTS ----------
@@ -234,8 +423,10 @@ export async function createClient(name: string, description: string): Promise<C
     `INSERT INTO clients (name, description, created_at) VALUES (?, ?, ?)`,
     [cleanName, description.trim(), now],
   );
+  const id = res.insertId ?? 0;
+  await enqueueSyncEvent(db, 'clients', 'create', id, {name: cleanName, description: description.trim()});
   return {
-    id: res.insertId ?? 0,
+    id,
     name: cleanName,
     description: description.trim(),
     created_at: now,
@@ -257,6 +448,7 @@ export async function updateClient(id: number, name: string, description: string
     description.trim(),
     id,
   ]);
+  await enqueueSyncEvent(db, 'clients', 'update', id, {name: cleanName, description: description.trim()});
 }
 
 export async function deleteClient(id: number): Promise<void> {
@@ -269,6 +461,7 @@ export async function deleteClient(id: number): Promise<void> {
     throw new Error('No se puede eliminar este cliente porque ya tiene ventas registradas.');
   }
   await db.execute(`DELETE FROM clients WHERE id = ?`, [id]);
+  await enqueueSyncEvent(db, 'clients', 'delete', id, {id});
 }
 
 // ---------- FISHERMEN ----------
@@ -298,8 +491,13 @@ export async function createFisherman(name: string, boatOrZone = ''): Promise<Fi
     `INSERT INTO fishermen (name, boat_or_zone, active, created_at) VALUES (?, ?, 1, ?)`,
     [cleanName, boatOrZone.trim(), now],
   );
+  const id = res.insertId ?? 0;
+  await enqueueSyncEvent(db, 'fishermen', 'create', id, {
+    name: cleanName,
+    boat_or_zone: boatOrZone.trim(),
+  });
   return {
-    id: res.insertId ?? 0,
+    id,
     name: cleanName,
     boat_or_zone: boatOrZone.trim(),
     active: 1,
@@ -318,6 +516,10 @@ export async function updateFisherman(id: number, name: string, boatOrZone: stri
     boatOrZone.trim(),
     id,
   ]);
+  await enqueueSyncEvent(db, 'fishermen', 'update', id, {
+    name: cleanName,
+    boat_or_zone: boatOrZone.trim(),
+  });
 }
 
 export async function deleteFisherman(id: number): Promise<void> {
@@ -330,6 +532,7 @@ export async function deleteFisherman(id: number): Promise<void> {
     throw new Error('No se puede eliminar este pescador porque tiene capturas registradas.');
   }
   await db.execute(`DELETE FROM fishermen WHERE id = ?`, [id]);
+  await enqueueSyncEvent(db, 'fishermen', 'delete', id, {id});
 }
 
 // ---------- FISH TYPES & PRICES ----------
@@ -354,15 +557,21 @@ export async function createFishType(name: string, pricePerKg: number): Promise<
   );
   if (existing.length > 0) {
     await db.execute(`UPDATE fish_types SET price_per_kg = ? WHERE id = ?`, [price, existing[0].id]);
-    return {...existing[0], price_per_kg: price};
+    await enqueueSyncEvent(db, 'fish_types', 'update', existing[0].id, {
+      name: existing[0].name,
+      price_per_kg: price,
+    });
+      return {...existing[0], price_per_kg: price};
   }
   const now = new Date().toISOString();
   const res = await db.execute(
     `INSERT INTO fish_types (name, price_per_kg, active, created_at) VALUES (?, ?, 1, ?)`,
     [cleanName, price, now],
   );
+  const id = res.insertId ?? 0;
+  await enqueueSyncEvent(db, 'fish_types', 'create', id, {name: cleanName, price_per_kg: price});
   return {
-    id: res.insertId ?? 0,
+    id,
     name: cleanName,
     price_per_kg: price,
     active: 1,
@@ -399,6 +608,11 @@ export async function updateFishType(
         [price, applyToDateCatches, id, cleanName],
       );
     }
+    await enqueueSyncEvent(tx, 'fish_types', 'update', id, {
+      name: cleanName,
+      price_per_kg: price,
+      applyToDateCatches: applyToDateCatches ?? null,
+    });
   });
 }
 
@@ -412,6 +626,7 @@ export async function deleteFishType(id: number): Promise<void> {
     throw new Error('No se puede eliminar este tipo porque ya tiene pesca registrada.');
   }
   await db.execute(`DELETE FROM fish_types WHERE id = ?`, [id]);
+  await enqueueSyncEvent(db, 'fish_types', 'delete', id, {id});
 }
 
 // ---------- CATCHES (MULTI-FISHERMAN) ----------
@@ -564,7 +779,7 @@ export async function createCatch(input: {
   const price = round2(Math.max(0, input.price_per_kg || 0));
   const db = await initDatabase();
 
-  return db.transaction(async (tx) => {
+  const catchId = await db.transaction(async (tx) => {
     let resolvedTypeId = input.fish_type_id ?? null;
     if (!resolvedTypeId) {
       const existingType = await tx.query<{id: number}>(
@@ -598,23 +813,33 @@ export async function createCatch(input: {
         now,
       ],
     );
-    const catchId = res.insertId ?? 0;
+    const createdId = res.insertId ?? 0;
 
     for (const share of normalizedShares) {
       await tx.execute(
         `INSERT INTO catch_fishermen (catch_id, fisherman_id, kilos_share) VALUES (?, ?, ?)`,
-        [catchId, share.fisherman_id, share.kilos_share],
+        [createdId, share.fisherman_id, share.kilos_share],
       );
     }
 
-    return catchId;
+    await enqueueSyncEvent(tx, 'catches', 'create', createdId, {
+      catch_date: input.catch_date,
+      species: cleanSpecies,
+      kilos: totalKilos,
+      price_per_kg: price,
+      fishermen: normalizedShares,
+    });
+
+    return createdId;
   });
+  return catchId;
 }
 
 export async function updateCatchPrice(id: number, pricePerKg: number): Promise<void> {
   const price = round2(Math.max(0, pricePerKg));
   const db = await initDatabase();
   await db.execute(`UPDATE catches SET price_per_kg = ? WHERE id = ?`, [price, id]);
+  await enqueueSyncEvent(db, 'catches', 'update_price', id, {price_per_kg: price});
 }
 
 export async function updateCatch(
@@ -680,6 +905,12 @@ export async function updateCatch(
         [id, share.fisherman_id, round3(share.kilos_share)],
       );
     }
+    await enqueueSyncEvent(tx, 'catches', 'update', id, {
+      species: cleanSpecies,
+      kilos: newTotalKilos,
+      price_per_kg: round2(Math.max(0, input.price_per_kg)),
+      fishermen: input.fishermen,
+    });
   });
 }
 
@@ -696,6 +927,7 @@ export async function deleteCatch(id: number): Promise<void> {
     throw new Error('No se puede eliminar este lote porque ya tiene ventas activas.');
   }
   await db.execute(`DELETE FROM catches WHERE id = ?`, [id]);
+  await enqueueSyncEvent(db, 'catches', 'delete', id, {id});
 }
 
 // ---------- DISPATCHES / SALES ----------
@@ -723,7 +955,7 @@ export async function createDispatch(input: {
 
   const db = await initDatabase();
 
-  return db.transaction(async (tx) => {
+  const dispatchId = await db.transaction(async (tx) => {
     let totalKilos = 0;
     let totalAmount = 0;
     const preparedItems: Array<{
@@ -810,14 +1042,14 @@ export async function createDispatch(input: {
         now,
       ],
     );
-    const dispatchId = headerRes.insertId ?? 0;
+    const createdDispatchId = headerRes.insertId ?? 0;
 
     for (const item of preparedItems) {
       await tx.execute(
         `INSERT INTO dispatch_items (dispatch_id, catch_id, fisherman_name, species, kilos, price_per_kg, subtotal)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
         [
-          dispatchId,
+          createdDispatchId,
           item.catch_id,
           item.fisherman_name,
           item.species,
@@ -828,8 +1060,19 @@ export async function createDispatch(input: {
       );
     }
 
-    return dispatchId;
+    await enqueueSyncEvent(tx, 'dispatches', 'create', createdDispatchId, {
+      client_id: input.client_id,
+      dispatch_date: input.dispatch_date,
+      total_kilos: totalKilos,
+      total_amount: totalAmount,
+      payment_received: input.payment_received,
+      status: input.status,
+      items: preparedItems,
+    });
+
+    return createdDispatchId;
   });
+  return dispatchId;
 }
 
 export async function updateDispatchPaymentAndStatus(
@@ -846,6 +1089,7 @@ export async function updateDispatchPaymentAndStatus(
   if (patch.status) {
     await db.execute(`UPDATE dispatches SET status = ? WHERE id = ?`, [patch.status, id]);
   }
+  await enqueueSyncEvent(db, 'dispatches', 'update_status', id, patch);
 }
 
 export async function listDispatches(filters?: {
@@ -937,6 +1181,7 @@ export async function listDispatches(filters?: {
 export async function deleteDispatch(id: number): Promise<void> {
   const db = await initDatabase();
   await db.execute(`DELETE FROM dispatches WHERE id = ?`, [id]);
+  await enqueueSyncEvent(db, 'dispatches', 'delete', id, {id});
 }
 
 // ---------- SUMMARIES ----------

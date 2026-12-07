@@ -100,6 +100,25 @@ export interface DailySummary {
 
 export interface AppSettings {
   currency_symbol: string;
+  sync_endpoint: string;
+}
+
+export interface SyncQueueItem {
+  id: number;
+  entity: string;
+  action: string;
+  record_id: number | null;
+  payload: string;
+  status: 'pending' | 'synced' | 'error';
+  error_message: string;
+  created_at: string;
+  synced_at: string | null;
+}
+
+export interface SyncStatus {
+  pendingCount: number;
+  lastSyncedAt: string | null;
+  syncEndpoint: string;
 }
 
 export type SqlValue = string | number | null;

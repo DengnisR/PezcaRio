@@ -4,25 +4,29 @@ import {
   Download,
   FileSpreadsheet,
   Receipt,
+  RefreshCw,
   Search,
   Settings,
   Trash2,
   Upload,
 } from 'lucide-react';
-import {useEffect, useMemo, useRef, useState, type ChangeEvent} from 'react';
+import {useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent} from 'react';
 import {
   deleteDispatch,
   listDispatches,
   updateCurrencySymbol,
   updateDispatchPaymentAndStatus,
+  updateSyncEndpoint,
 } from '../db/repository';
 import {getSqliteDriver} from '../db/sqliteAdapter';
-import type {Dispatch, SaleStatus} from '../types/domain';
+import type {Dispatch, SaleStatus, SyncStatus} from '../types/domain';
 import {formatDisplayDate, formatKg, formatMoney, formatShortTime} from '../utils/format';
 
 interface SalesHistoryViewProps {
   selectedDate: string;
   currencySymbol: string;
+  syncStatus: SyncStatus;
+  onManualSync: () => Promise<void>;
   onCurrencyChanged: (symbol: string) => Promise<void>;
   onRefresh: () => Promise<void>;
 }
@@ -39,6 +43,8 @@ const STATUS_OPTIONS: Array<{value: SaleStatus; label: string}> = [
 export function SalesHistoryView({
   selectedDate,
   currencySymbol,
+  syncStatus,
+  onManualSync,
   onCurrencyChanged,
   onRefresh,
 }: SalesHistoryViewProps) {
@@ -48,12 +54,17 @@ export function SalesHistoryView({
   const [dispatches, setDispatches] = useState<Dispatch[]>([]);
   const [expandedIds, setExpandedIds] = useState<Record<number, boolean>>({});
   const [showSettings, setShowSettings] = useState(false);
+  const [endpointInput, setEndpointInput] = useState(syncStatus.syncEndpoint);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [engineType, setEngineType] = useState<'cordova-sqlite' | 'sqljs-web'>('sqljs-web');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setEndpointInput(syncStatus.syncEndpoint);
+  }, [syncStatus.syncEndpoint]);
 
   const loadDispatches = async () => {
     setLoading(true);
@@ -517,7 +528,7 @@ export function SalesHistoryView({
         >
           <span className="flex items-center gap-2">
             <Settings className="w-4 h-4 text-slate-500" />
-            <span>Moneda y respaldo SQLite</span>
+            <span>Moneda, sincronización y respaldo</span>
           </span>
           {showSettings ? (
             <ChevronUp className="w-4 h-4 text-slate-400" />
@@ -527,7 +538,7 @@ export function SalesHistoryView({
         </button>
 
         {showSettings && (
-          <div className="px-4 sm:px-5 pb-4 pt-2 border-t border-slate-100 space-y-4">
+          <div className="px-4 sm:px-5 pb-5 pt-3 border-t border-slate-100 space-y-5">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-xs text-slate-500 mr-1">Moneda:</span>
               {CURRENCY_OPTIONS.map((sym) => (
@@ -546,8 +557,74 @@ export function SalesHistoryView({
               ))}
             </div>
 
+            {/* Offline Cache & Sync */}
+            <div className="pt-3 border-t border-slate-100 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold text-slate-800">
+                    Almacenamiento offline (SQLite)
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    {syncStatus.pendingCount > 0
+                      ? `${syncStatus.pendingCount} cambios pendientes por sincronizar`
+                      : 'Todo sincronizado'}
+                    {syncStatus.lastSyncedAt
+                      ? ` · Última: ${formatShortTime(syncStatus.lastSyncedAt)}`
+                      : ''}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setError(null);
+                    try {
+                      await onManualSync();
+                      setStatusMessage('Base local y sincronización actualizadas.');
+                    } catch (err) {
+                      setError(
+                        err instanceof Error ? err.message : 'No se pudo completar la sincronización.',
+                      );
+                    }
+                  }}
+                  className="min-h-[38px] px-3 py-1.5 text-xs font-semibold text-[#0F5E6E] bg-[#0F5E6E]/10 hover:bg-[#0F5E6E]/15 rounded-xl inline-flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Sincronizar</span>
+                </button>
+              </div>
+
+              <form
+                onSubmit={async (e: FormEvent) => {
+                  e.preventDefault();
+                  await updateSyncEndpoint(endpointInput);
+                  await onRefresh();
+                  setStatusMessage(
+                    endpointInput.trim()
+                      ? 'URL de sincronización remota guardada.'
+                      : 'Sincronización remota desactivada (solo SQLite local).',
+                  );
+                }}
+                className="flex flex-col sm:flex-row gap-2"
+              >
+                <input
+                  type="url"
+                  value={endpointInput}
+                  onChange={(e) => setEndpointInput(e.target.value)}
+                  placeholder="URL servidor de sincronización (opcional, ej. https://...)"
+                  className="flex-1 min-h-[40px] px-3 py-1.5 text-xs border border-slate-300 rounded-xl focus:outline-none focus:border-[#0F5E6E]"
+                />
+                <button
+                  type="submit"
+                  className="min-h-[40px] px-3.5 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl whitespace-nowrap"
+                >
+                  Guardar URL
+                </button>
+              </form>
+            </div>
+
             {engineType === 'sqljs-web' ? (
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={handleExportSqlite}
